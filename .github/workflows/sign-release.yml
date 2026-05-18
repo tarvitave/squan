@@ -1,0 +1,97 @@
+name: Build, Sign & Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  id-token: write
+  contents: write
+
+jobs:
+  build-and-sign-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build server
+        run: npm run build:server
+
+      - name: Build client
+        run: npm run build:client
+
+      - name: Package Electron
+        run: npm run package
+
+      - name: Find built binary
+        id: find-binary
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem out/make/zip/win32/x64/*.zip | Select-Object -First 1
+          echo "ZIP_PATH=$($zip.FullName)" >> $env:GITHUB_OUTPUT
+          echo "ZIP_NAME=$($zip.Name)" >> $env:GITHUB_OUTPUT
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Install Trusted Signing Client
+        shell: pwsh
+        run: |
+          nuget install Microsoft.ArtifactSigning.Client -OutputDirectory signing-tools -Source https://api.nuget.org/v3/index.json
+
+      - name: Extract and Sign
+        shell: pwsh
+        run: |
+          # Extract
+          Expand-Archive -Path "${{ steps.find-binary.outputs.ZIP_PATH }}" -DestinationPath sign-temp -Force
+          
+          # Find signtool
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits" -Recurse -Filter "signtool.exe" | 
+            Where-Object { $_.FullName -like "*x64*" } | Select-Object -First 1
+          
+          # Find dlib
+          $dlib = Get-ChildItem signing-tools -Recurse -Filter "Azure.CodeSigning.Dlib.dll" |
+            Where-Object { $_.FullName -like "*x64*" } | Select-Object -First 1
+          
+          # Create signing config
+          @{
+            Endpoint = "https://eus.codesigning.azure.net"
+            CodeSigningAccountName = "squan-codesign"
+            CertificateProfileName = "squan-public-trust"
+          } | ConvertTo-Json | Set-Content signing-config.json
+          
+          # Sign all exe and dll files
+          $files = Get-ChildItem sign-temp -Recurse -Include *.exe, *.dll
+          foreach ($f in $files) {
+            Write-Host "Signing: $($f.Name)"
+            & $signtool.FullName sign /v /fd sha256 /tr "http://timestamp.acs.microsoft.com" /td sha256 /dlib $dlib.FullName /dmdf signing-config.json $f.FullName
+          }
+          
+          # Verify main exe
+          $mainExe = Get-ChildItem sign-temp -Recurse -Filter "Squan.exe" | Select-Object -First 1
+          & $signtool.FullName verify /pa $mainExe.FullName
+          
+          # Re-package
+          $version = "${{ github.ref_name }}".TrimStart('v')
+          $signedZip = "Squan-${version}-win64-signed.zip"
+          Compress-Archive -Path "sign-temp\*" -DestinationPath $signedZip -Force
+          echo "SIGNED_ZIP=$signedZip" >> $env:GITHUB_OUTPUT
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Squan-*-signed.zip
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
