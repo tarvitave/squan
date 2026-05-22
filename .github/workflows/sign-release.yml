@@ -308,14 +308,23 @@ jobs:
           
           mkdir -p release-output
           
-          BUILD_DIR="`${{ github.workspace }}/squan-dist"`; DMG=$(find `$BUILD_DIR -name "*.dmg" 2>/dev/null | head -1)
-          ZIP=$(find out -name "*.zip" 2>/dev/null | head -1)
+          BUILD_DIR="${{ github.workspace }}/squan-dist"
           
-          if [ -n "$DMG" ]; then
-            cp "$DMG" "release-output/Squan-${VERSION}-macos-${ARCH}.dmg"
-          elif [ -n "$APP" ]; then
+          # Find outputs
+          DMG=$(find "$BUILD_DIR" -name "*.dmg" 2>/dev/null | head -1)
+          ZIP=$(find "$BUILD_DIR" -name "*.zip" 2>/dev/null | head -1)
+          APP=$(find "$BUILD_DIR" -name "Squan.app" -type d 2>/dev/null | head -1)
+          
+          # Create DMG from app if it doesn't exist
+          if [ -z "$DMG" ] && [ -n "$APP" ]; then
+            echo "Creating DMG from app..."
             hdiutil create -volname "Squan" -srcfolder "$APP" -ov -format UDZO "release-output/Squan-${VERSION}-macos-${ARCH}.dmg"
+            DMG="release-output/Squan-${VERSION}-macos-${ARCH}.dmg"
+          elif [ -n "$DMG" ]; then
+            cp "$DMG" "release-output/Squan-${VERSION}-macos-${ARCH}.dmg"
           fi
+          
+          # Copy ZIP if exists
           if [ -n "$ZIP" ]; then
             cp "$ZIP" "release-output/Squan-${VERSION}-macos-${ARCH}.zip"
           fi
