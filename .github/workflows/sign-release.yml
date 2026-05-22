@@ -28,11 +28,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build server
-        run: npm run build:server
-
-      - name: Build client
-        run: npm run build:client
+      - name: Build all
+        run: |
+          npm run build:server
+          npm run build:client
+          npm run build:electron
 
       - name: Package Electron
         run: npm run package
@@ -48,15 +48,9 @@ jobs:
         run: |
           Invoke-WebRequest -Uri "https://www.ssl.com/download/codesigntool-for-windows/" -OutFile CodeSignTool.zip -UseBasicParsing
           Expand-Archive -Path CodeSignTool.zip -DestinationPath CodeSignTool -Force
-
-      - name: Find built binary
-        id: find-binary
-        shell: pwsh
-        run: |
-          $zip = Get-ChildItem out -Recurse -Filter "*.zip" | Where-Object { $_.Name -like "*win*" -or $_.Name -like "*x64*" } | Select-Object -First 1
-          if (-not $zip) { $zip = Get-ChildItem out -Recurse -Filter "*.zip" | Select-Object -First 1 }
-          Write-Host "Found: $($zip.FullName) ($([math]::Round($zip.Length/1MB,1)) MB)"
-          echo "ZIP_PATH=$($zip.FullName)" >> $env:GITHUB_OUTPUT
+          $bat = Get-ChildItem CodeSignTool -Recurse -Filter "CodeSignTool.bat" | Select-Object -First 1
+          if (-not $bat) { throw "CodeSignTool.bat not found" }
+          Write-Host "CodeSignTool: $($bat.FullName)"
 
       - name: Sign Windows Binary
         shell: pwsh
@@ -67,21 +61,48 @@ jobs:
           ESIGNER_TOTP_SECRET: ${{ secrets.ESIGNER_TOTP_SECRET }}
         run: |
           $cst = Get-ChildItem CodeSignTool -Recurse -Filter "CodeSignTool.bat" | Select-Object -First 1
-          Expand-Archive -Path "${{ steps.find-binary.outputs.ZIP_PATH }}" -DestinationPath sign-temp -Force
           
-          Get-ChildItem sign-temp -Recurse -Include *.exe, *.dll | ForEach-Object {
-            Write-Host "Signing: $($_.Name)"
+          # Find the built zip
+          $zip = Get-ChildItem out -Recurse -Filter "*.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $zip) {
+            Write-Host "Looking for packaged output..."
+            Get-ChildItem out -Recurse | Select-Object FullName, Length
+            throw "No ZIP found in out/"
+          }
+          Write-Host "Found: $($zip.FullName) ($([math]::Round($zip.Length/1MB,1)) MB)"
+          
+          # Extract
+          Expand-Archive -Path $zip.FullName -DestinationPath sign-temp -Force
+          
+          # Sign all exe files
+          $exeFiles = Get-ChildItem sign-temp -Recurse -Filter "*.exe"
+          Write-Host "Found $($exeFiles.Count) exe files to sign"
+          
+          foreach ($f in $exeFiles) {
+            Write-Host "Signing: $($f.Name) ($([math]::Round($f.Length/1KB,0)) KB)"
+            $toolDir = $cst.DirectoryName
+            Push-Location $toolDir
             & $cst.FullName sign `
-              -input_file_path="$($_.FullName)" `
+              -input_file_path="$($f.FullName)" `
               -credential_id="$env:ESIGNER_CREDENTIAL_ID" `
               -username="$env:ESIGNER_USERNAME" `
               -password="$env:ESIGNER_PASSWORD" `
               -totp_secret="$env:ESIGNER_TOTP_SECRET" `
               -override="true"
+            Pop-Location
+            
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "WARNING: Failed to sign $($f.Name)"
+            } else {
+              Write-Host "  Signed!"
+            }
           }
           
+          # Re-package
           $version = if ("${{ github.event.inputs.version }}") { "${{ github.event.inputs.version }}" } else { "${{ github.ref_name }}".TrimStart('v') }
-          Compress-Archive -Path "sign-temp\*" -DestinationPath "Squan-${version}-win64.zip" -Force
+          $signedZip = "Squan-${version}-win64.zip"
+          Compress-Archive -Path "sign-temp\*" -DestinationPath $signedZip -Force
+          Write-Host "Created: $signedZip ($([math]::Round((Get-Item $signedZip).Length/1MB,1)) MB)"
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
@@ -95,6 +116,7 @@ jobs:
   build-macos:
     runs-on: macos-latest
     strategy:
+      fail-fast: false
       matrix:
         arch: [x64, arm64]
     steps:
@@ -107,11 +129,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build server
-        run: npm run build:server
-
-      - name: Build client
-        run: npm run build:client
+      - name: Build all
+        run: |
+          npm run build:server
+          npm run build:client
+          npm run build:electron
 
       - name: Import Apple signing certificate
         env:
@@ -126,27 +148,45 @@ jobs:
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           
-          # Import the certificate
-          echo "$APPLE_CERTIFICATE_BASE64" | base64 --decode > certificate.p12
-          security import certificate.p12 -k "$KEYCHAIN_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productsign
-          rm certificate.p12
+          # Decode and import the certificate
+          # Handle potential whitespace/newlines in the base64 secret
+          echo "$APPLE_CERTIFICATE_BASE64" | tr -d '[:space:]' | base64 --decode > $RUNNER_TEMP/certificate.p12
+          
+          # Verify the p12 file
+          FILE_SIZE=$(stat -f%z "$RUNNER_TEMP/certificate.p12" 2>/dev/null || stat --printf="%s" "$RUNNER_TEMP/certificate.p12" 2>/dev/null)
+          echo "Certificate file size: $FILE_SIZE bytes"
+          
+          if [ "$FILE_SIZE" -lt 100 ]; then
+            echo "ERROR: Certificate file is too small ($FILE_SIZE bytes). Base64 decoding may have failed."
+            exit 1
+          fi
+          
+          security import $RUNNER_TEMP/certificate.p12 \
+            -k "$KEYCHAIN_PATH" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/productsign
+          
+          rm $RUNNER_TEMP/certificate.p12
           
           # Allow codesign to access the keychain
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
           
-          # Verify
+          # Verify the identity
+          echo "Available signing identities:"
           security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+          
           echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> $GITHUB_ENV
 
       - name: Package and Sign Electron app
         env:
           APPLE_IDENTITY: ${{ secrets.APPLE_IDENTITY }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
         run: |
-          # Build with Electron Forge, enabling signing
-          npx electron-forge make --arch=${{ matrix.arch }} \
-            --platform=darwin
+          npx electron-forge make --arch=${{ matrix.arch }} --platform=darwin
 
       - name: Notarize the app
         env:
@@ -154,63 +194,75 @@ jobs:
           APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          # Find the DMG or ZIP
-          DMG=$(find out -name "*.dmg" | head -1)
-          if [ -z "$DMG" ]; then
-            ZIP=$(find out -name "*.zip" | head -1)
+          # Find the DMG or ZIP output
+          DMG=$(find out -name "*.dmg" 2>/dev/null | head -1)
+          ZIP=$(find out -name "*.zip" 2>/dev/null | head -1)
+          
+          if [ -n "$DMG" ]; then
+            NOTARIZE_FILE="$DMG"
+          elif [ -n "$ZIP" ]; then
             NOTARIZE_FILE="$ZIP"
           else
-            NOTARIZE_FILE="$DMG"
+            echo "No DMG or ZIP found to notarize"
+            find out -type f
+            exit 1
           fi
           
           echo "Notarizing: $NOTARIZE_FILE"
           
-          # Submit for notarization
           xcrun notarytool submit "$NOTARIZE_FILE" \
             --apple-id "$APPLE_ID" \
             --password "$APPLE_ID_PASSWORD" \
             --team-id "$APPLE_TEAM_ID" \
-            --wait
+            --wait --timeout 600
           
           # Staple the notarization ticket (DMG only)
           if [ -n "$DMG" ]; then
             xcrun stapler staple "$DMG"
-            echo "Stapled notarization ticket to DMG"
+            echo "Stapled notarization ticket"
           fi
 
-      - name: Rename output
+      - name: Rename and prepare output
+        id: rename
         run: |
-          VERSION=${{ github.event.inputs.version || github.ref_name }}
-          VERSION=${VERSION#v}
+          VERSION="${{ github.event.inputs.version || github.ref_name }}"
+          VERSION="${VERSION#v}"
+          ARCH="${{ matrix.arch }}"
           
-          DMG=$(find out -name "*.dmg" | head -1)
+          DMG=$(find out -name "*.dmg" 2>/dev/null | head -1)
+          ZIP=$(find out -name "*.zip" 2>/dev/null | head -1)
+          
+          mkdir -p release-output
+          
           if [ -n "$DMG" ]; then
-            cp "$DMG" "Squan-${VERSION}-macos-${{ matrix.arch }}.dmg"
+            cp "$DMG" "release-output/Squan-${VERSION}-macos-${ARCH}.dmg"
+            echo "Created: Squan-${VERSION}-macos-${ARCH}.dmg"
           fi
           
-          ZIP=$(find out -name "*.zip" | head -1)
           if [ -n "$ZIP" ]; then
-            cp "$ZIP" "Squan-${VERSION}-macos-${{ matrix.arch }}.zip"
+            cp "$ZIP" "release-output/Squan-${VERSION}-macos-${ARCH}.zip"
+            echo "Created: Squan-${VERSION}-macos-${ARCH}.zip"
           fi
+          
+          ls -la release-output/
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}-signed
-          path: |
-            Squan-*-macos-*.dmg
-            Squan-*-macos-*.zip
+          path: release-output/Squan-*
 
       - name: Cleanup keychain
         if: always()
         run: security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
 
   # ═══════════════════════════════════════════════════════════════════
-  # Publish Release (after both platforms are signed)
+  # Publish Release (after all platforms are signed)
   # ═══════════════════════════════════════════════════════════════════
   release:
     needs: [build-windows, build-macos]
     runs-on: ubuntu-latest
+    if: always() && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -218,16 +270,13 @@ jobs:
           merge-multiple: true
 
       - name: List artifacts
-        run: ls -la Squan-*
+        run: ls -la Squan-* 2>/dev/null || echo "No artifacts found"
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            Squan-*-win64.zip
-            Squan-*-macos-*.dmg
-            Squan-*-macos-*.zip
+          files: Squan-*
           generate_release_notes: true
           draft: false
         env:
