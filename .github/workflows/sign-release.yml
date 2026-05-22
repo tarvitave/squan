@@ -35,7 +35,13 @@ jobs:
           npm run build:electron
 
       - name: Package Electron
-        run: npm run package
+        shell: pwsh
+        run: |
+          npm run package
+          Write-Host "=== Package output ==="
+          Get-ChildItem -Recurse -Filter "*.zip" | Select-Object FullName, Length
+          Get-ChildItem -Recurse -Filter "*.exe" -Path out 2>$null | Select-Object FullName, Length
+          if (Test-Path out) { Get-ChildItem out -Recurse -Directory | Select-Object FullName }
 
       - name: Install Java (required by CodeSignTool)
         uses: actions/setup-java@v4
@@ -48,9 +54,6 @@ jobs:
         run: |
           Invoke-WebRequest -Uri "https://www.ssl.com/download/codesigntool-for-windows/" -OutFile CodeSignTool.zip -UseBasicParsing
           Expand-Archive -Path CodeSignTool.zip -DestinationPath CodeSignTool -Force
-          $bat = Get-ChildItem CodeSignTool -Recurse -Filter "CodeSignTool.bat" | Select-Object -First 1
-          if (-not $bat) { throw "CodeSignTool.bat not found" }
-          Write-Host "CodeSignTool: $($bat.FullName)"
 
       - name: Sign Windows Binary
         shell: pwsh
@@ -62,17 +65,24 @@ jobs:
         run: |
           $cst = Get-ChildItem CodeSignTool -Recurse -Filter "CodeSignTool.bat" | Select-Object -First 1
           
-          # Find the built zip
-          $zip = Get-ChildItem out -Recurse -Filter "*.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $zip) {
-            Write-Host "Looking for packaged output..."
-            Get-ChildItem out -Recurse | Select-Object FullName, Length
-            throw "No ZIP found in out/"
-          }
-          Write-Host "Found: $($zip.FullName) ($([math]::Round($zip.Length/1MB,1)) MB)"
+          # Find the packaged output — could be a zip or a directory
+          $zip = Get-ChildItem . -Recurse -Filter "*.zip" | Where-Object { $_.FullName -notlike "*node_modules*" -and $_.FullName -notlike "*CodeSignTool*" } | Select-Object -First 1
           
-          # Extract
-          Expand-Archive -Path $zip.FullName -DestinationPath sign-temp -Force
+          if ($zip) {
+            Write-Host "Found ZIP: $($zip.FullName) ($([math]::Round($zip.Length/1MB,1)) MB)"
+            Expand-Archive -Path $zip.FullName -DestinationPath sign-temp -Force
+          } else {
+            # Look for the Electron output directory
+            $appDir = Get-ChildItem . -Recurse -Directory | Where-Object { $_.Name -like "Squan-win32-*" -or $_.Name -like "squan-win32-*" } | Select-Object -First 1
+            if ($appDir) {
+              Write-Host "Found app directory: $($appDir.FullName)"
+              Copy-Item -Path "$($appDir.FullName)\*" -Destination "sign-temp" -Recurse -Force
+            } else {
+              Write-Host "=== All files in project ==="
+              Get-ChildItem . -Recurse -Filter "Squan*" | Where-Object { $_.FullName -notlike "*node_modules*" } | Select-Object FullName, Length
+              throw "No packaged output found"
+            }
+          }
           
           # Sign all exe files
           $exeFiles = Get-ChildItem sign-temp -Recurse -Filter "*.exe"
@@ -80,8 +90,7 @@ jobs:
           
           foreach ($f in $exeFiles) {
             Write-Host "Signing: $($f.Name) ($([math]::Round($f.Length/1KB,0)) KB)"
-            $toolDir = $cst.DirectoryName
-            Push-Location $toolDir
+            Push-Location $cst.DirectoryName
             & $cst.FullName sign `
               -input_file_path="$($f.FullName)" `
               -credential_id="$env:ESIGNER_CREDENTIAL_ID" `
@@ -148,16 +157,35 @@ jobs:
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           
-          # Decode and import the certificate
-          # Handle potential whitespace/newlines in the base64 secret
-          echo "$APPLE_CERTIFICATE_BASE64" | tr -d '[:space:]' | base64 --decode > $RUNNER_TEMP/certificate.p12
+          # Write base64 to file first, then decode (avoids shell escaping issues)
+          echo "$APPLE_CERTIFICATE_BASE64" > $RUNNER_TEMP/cert_b64.txt
           
-          # Verify the p12 file
-          FILE_SIZE=$(stat -f%z "$RUNNER_TEMP/certificate.p12" 2>/dev/null || stat --printf="%s" "$RUNNER_TEMP/certificate.p12" 2>/dev/null)
-          echo "Certificate file size: $FILE_SIZE bytes"
+          # Debug: show file stats
+          echo "Base64 file size: $(wc -c < $RUNNER_TEMP/cert_b64.txt) bytes"
+          echo "Base64 first 20 chars: $(head -c 20 $RUNNER_TEMP/cert_b64.txt)"
+          
+          # Clean and decode
+          cat $RUNNER_TEMP/cert_b64.txt | tr -d '[:space:]' > $RUNNER_TEMP/cert_b64_clean.txt
+          echo "Cleaned base64 size: $(wc -c < $RUNNER_TEMP/cert_b64_clean.txt) bytes"
+          
+          # Use python for more robust base64 decoding
+          python3 -c "
+          import base64, sys
+          with open('$RUNNER_TEMP/cert_b64_clean.txt', 'r') as f:
+              b64 = f.read().strip()
+          data = base64.b64decode(b64)
+          with open('$RUNNER_TEMP/certificate.p12', 'wb') as f:
+              f.write(data)
+          print(f'Decoded {len(data)} bytes')
+          "
+          
+          FILE_SIZE=$(stat -f%z "$RUNNER_TEMP/certificate.p12" 2>/dev/null || echo "0")
+          echo "P12 file size: $FILE_SIZE bytes"
           
           if [ "$FILE_SIZE" -lt 100 ]; then
-            echo "ERROR: Certificate file is too small ($FILE_SIZE bytes). Base64 decoding may have failed."
+            echo "ERROR: Certificate file is too small ($FILE_SIZE bytes)"
+            echo "Base64 content (first 100 chars):"
+            head -c 100 $RUNNER_TEMP/cert_b64_clean.txt
             exit 1
           fi
           
@@ -167,13 +195,12 @@ jobs:
             -T /usr/bin/codesign \
             -T /usr/bin/productsign
           
-          rm $RUNNER_TEMP/certificate.p12
+          rm -f $RUNNER_TEMP/certificate.p12 $RUNNER_TEMP/cert_b64.txt $RUNNER_TEMP/cert_b64_clean.txt
           
           # Allow codesign to access the keychain
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
           
-          # Verify the identity
           echo "Available signing identities:"
           security find-identity -v -p codesigning "$KEYCHAIN_PATH"
           
@@ -194,7 +221,6 @@ jobs:
           APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          # Find the DMG or ZIP output
           DMG=$(find out -name "*.dmg" 2>/dev/null | head -1)
           ZIP=$(find out -name "*.zip" 2>/dev/null | head -1)
           
@@ -216,32 +242,27 @@ jobs:
             --team-id "$APPLE_TEAM_ID" \
             --wait --timeout 600
           
-          # Staple the notarization ticket (DMG only)
           if [ -n "$DMG" ]; then
             xcrun stapler staple "$DMG"
             echo "Stapled notarization ticket"
           fi
 
       - name: Rename and prepare output
-        id: rename
         run: |
           VERSION="${{ github.event.inputs.version || github.ref_name }}"
           VERSION="${VERSION#v}"
           ARCH="${{ matrix.arch }}"
           
+          mkdir -p release-output
+          
           DMG=$(find out -name "*.dmg" 2>/dev/null | head -1)
           ZIP=$(find out -name "*.zip" 2>/dev/null | head -1)
           
-          mkdir -p release-output
-          
           if [ -n "$DMG" ]; then
             cp "$DMG" "release-output/Squan-${VERSION}-macos-${ARCH}.dmg"
-            echo "Created: Squan-${VERSION}-macos-${ARCH}.dmg"
           fi
-          
           if [ -n "$ZIP" ]; then
             cp "$ZIP" "release-output/Squan-${VERSION}-macos-${ARCH}.zip"
-            echo "Created: Squan-${VERSION}-macos-${ARCH}.zip"
           fi
           
           ls -la release-output/
@@ -257,7 +278,7 @@ jobs:
         run: security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
 
   # ═══════════════════════════════════════════════════════════════════
-  # Publish Release (after all platforms are signed)
+  # Publish Release
   # ═══════════════════════════════════════════════════════════════════
   release:
     needs: [build-windows, build-macos]
