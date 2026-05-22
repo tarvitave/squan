@@ -168,11 +168,13 @@ jobs:
           cat $RUNNER_TEMP/cert_b64.txt | tr -d '[:space:]' > $RUNNER_TEMP/cert_b64_clean.txt
           echo "Cleaned base64 size: $(wc -c < $RUNNER_TEMP/cert_b64_clean.txt) bytes"
           
-          # Use python for more robust base64 decoding
+          # Use python for more robust base64 decoding (handles BOM, non-ASCII)
           python3 -c "
-          import base64, sys
-          with open('$RUNNER_TEMP/cert_b64_clean.txt', 'r') as f:
+          import base64, re
+          with open('$RUNNER_TEMP/cert_b64_clean.txt', 'r', encoding='utf-8-sig') as f:
               b64 = f.read().strip()
+          b64 = re.sub(r'[^A-Za-z0-9+/=]', '', b64)
+          print(f'Clean base64: {len(b64)} chars, starts with: {b64[:20]}')
           data = base64.b64decode(b64)
           with open('$RUNNER_TEMP/certificate.p12', 'wb') as f:
               f.write(data)
