@@ -72,7 +72,8 @@ jobs:
             $appDir = Get-ChildItem $buildDir -Directory | Where-Object { $_.Name -like "Squan-*" } | Select-Object -First 1
             if ($appDir) {
               Write-Host "Found app directory: $($appDir.FullName)"
-              Copy-Item -Path "$($appDir.FullName)\*" -Destination "sign-temp" -Recurse -Force
+              if (Test-Path "sign-temp") { Remove-Item "sign-temp" -Recurse -Force }
+              Copy-Item -Path $appDir.FullName -Destination "sign-temp" -Recurse
             } else {
               Write-Host "Build output:"
               Get-ChildItem $buildDir -Recurse | Select-Object FullName, Length
