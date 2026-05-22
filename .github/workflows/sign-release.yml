@@ -28,20 +28,14 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build all
-        run: |
-          npm run build:server
-          npm run build:client
-          npm run build:electron
-
-      - name: Package Electron
+      - name: Build and Package
         shell: pwsh
+        env:
+          SQUAN_BUILD_DIR: ${{ github.workspace }}/squan-dist
         run: |
           npm run package
           Write-Host "=== Package output ==="
-          Get-ChildItem -Recurse -Filter "*.zip" | Select-Object FullName, Length
-          Get-ChildItem -Recurse -Filter "*.exe" -Path out 2>$null | Select-Object FullName, Length
-          if (Test-Path out) { Get-ChildItem out -Recurse -Directory | Select-Object FullName }
+          Get-ChildItem $env:SQUAN_BUILD_DIR -Recurse | Select-Object FullName, Length
 
       - name: Install Java (required by CodeSignTool)
         uses: actions/setup-java@v4
@@ -65,21 +59,23 @@ jobs:
         run: |
           $cst = Get-ChildItem CodeSignTool -Recurse -Filter "CodeSignTool.bat" | Select-Object -First 1
           
-          # Find the packaged output — could be a zip or a directory
-          $zip = Get-ChildItem . -Recurse -Filter "*.zip" | Where-Object { $_.FullName -notlike "*node_modules*" -and $_.FullName -notlike "*CodeSignTool*" } | Select-Object -First 1
+          $buildDir = "${{ github.workspace }}/squan-dist"
+          
+          # Find ZIP in the build output
+          $zip = Get-ChildItem $buildDir -Recurse -Filter "*.zip" | Select-Object -First 1
           
           if ($zip) {
             Write-Host "Found ZIP: $($zip.FullName) ($([math]::Round($zip.Length/1MB,1)) MB)"
             Expand-Archive -Path $zip.FullName -DestinationPath sign-temp -Force
           } else {
-            # Look for the Electron output directory
-            $appDir = Get-ChildItem . -Recurse -Directory | Where-Object { $_.Name -like "Squan-win32-*" -or $_.Name -like "squan-win32-*" } | Select-Object -First 1
+            # Use the directory directly
+            $appDir = Get-ChildItem $buildDir -Directory | Where-Object { $_.Name -like "Squan-*" } | Select-Object -First 1
             if ($appDir) {
               Write-Host "Found app directory: $($appDir.FullName)"
               Copy-Item -Path "$($appDir.FullName)\*" -Destination "sign-temp" -Recurse -Force
             } else {
-              Write-Host "=== All files in project ==="
-              Get-ChildItem . -Recurse -Filter "Squan*" | Where-Object { $_.FullName -notlike "*node_modules*" } | Select-Object FullName, Length
+              Write-Host "Build output:"
+              Get-ChildItem $buildDir -Recurse | Select-Object FullName, Length
               throw "No packaged output found"
             }
           }
@@ -137,12 +133,6 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
-
-      - name: Build all
-        run: |
-          npm run build:server
-          npm run build:client
-          npm run build:electron
 
       - name: Import Apple signing certificate
         env:
@@ -208,14 +198,35 @@ jobs:
           
           echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> $GITHUB_ENV
 
-      - name: Package and Sign Electron app
+      - name: Build and Package
         env:
           APPLE_IDENTITY: ${{ secrets.APPLE_IDENTITY }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          SQUAN_BUILD_DIR: ${{ github.workspace }}/squan-dist
         run: |
-          npx electron-forge make --arch=${{ matrix.arch }} --platform=darwin
+          # Build and package (includes server bundling)
+          npm run package
+          
+          echo "=== Build output ==="
+          ls -la $SQUAN_BUILD_DIR/
+          
+          # Find the app to sign
+          APP=$(find $SQUAN_BUILD_DIR -name "Squan.app" -type d | head -1)
+          if [ -n "$APP" ]; then
+            echo "Signing: $APP"
+            codesign --deep --force --options runtime \
+              --entitlements entitlements.plist \
+              --sign "$APPLE_IDENTITY" \
+              "$APP"
+            echo "Verifying signature..."
+            codesign --verify --deep --strict "$APP"
+            echo "Signed and verified!"
+          else
+            echo "No .app found to sign"
+            find $SQUAN_BUILD_DIR -type d -maxdepth 2
+          fi
 
       - name: Notarize the app
         env:
@@ -223,16 +234,25 @@ jobs:
           APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          DMG=$(find out -name "*.dmg" 2>/dev/null | head -1)
-          ZIP=$(find out -name "*.zip" 2>/dev/null | head -1)
+          BUILD_DIR="${{ github.workspace }}/squan-dist"
+          DMG=$(find $BUILD_DIR -name "*.dmg" 2>/dev/null | head -1)
+          ZIP=$(find $BUILD_DIR -name "*.zip" 2>/dev/null | head -1)
+          APP=$(find $BUILD_DIR -name "Squan.app" -type d 2>/dev/null | head -1)
+          
+          # If no DMG/ZIP but we have .app, create a ZIP for notarization
+          if [ -z "$DMG" ] && [ -z "$ZIP" ] && [ -n "$APP" ]; then
+            echo "Creating ZIP from app for notarization..."
+            ditto -c -k --keepParent "$APP" "$BUILD_DIR/Squan-notarize.zip"
+            ZIP="$BUILD_DIR/Squan-notarize.zip"
+          fi
           
           if [ -n "$DMG" ]; then
             NOTARIZE_FILE="$DMG"
           elif [ -n "$ZIP" ]; then
             NOTARIZE_FILE="$ZIP"
           else
-            echo "No DMG or ZIP found to notarize"
-            find out -type f
+            echo "No DMG, ZIP, or app found to notarize"
+            find $BUILD_DIR -type f
             exit 1
           fi
           
@@ -257,11 +277,13 @@ jobs:
           
           mkdir -p release-output
           
-          DMG=$(find out -name "*.dmg" 2>/dev/null | head -1)
+          BUILD_DIR="`${{ github.workspace }}/squan-dist"`; DMG=$(find `$BUILD_DIR -name "*.dmg" 2>/dev/null | head -1)
           ZIP=$(find out -name "*.zip" 2>/dev/null | head -1)
           
           if [ -n "$DMG" ]; then
             cp "$DMG" "release-output/Squan-${VERSION}-macos-${ARCH}.dmg"
+          elif [ -n "$APP" ]; then
+            hdiutil create -volname "Squan" -srcfolder "$APP" -ov -format UDZO "release-output/Squan-${VERSION}-macos-${ARCH}.dmg"
           fi
           if [ -n "$ZIP" ]; then
             cp "$ZIP" "release-output/Squan-${VERSION}-macos-${ARCH}.zip"
@@ -311,3 +333,4 @@ jobs:
         with:
           name: all-signed-binaries
           path: Squan-*
+
