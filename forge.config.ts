@@ -24,7 +24,18 @@ const config: ForgeConfig = {
     // macOS-specific
     appCategoryType: 'public.app-category.developer-tools',
     darwinDarkModeSupport: true,
-    osxSign: false as any, // Skip code signing for now
+    osxSign: process.env.APPLE_IDENTITY ? {
+      identity: process.env.APPLE_IDENTITY,
+      type: 'distribution',
+      'hardened-runtime': true,
+      entitlements: './entitlements.plist',
+      'entitlements-inherit': './entitlements.plist',
+    } : (false as any),
+    osxNotarize: process.env.APPLE_ID ? {
+      appleId: process.env.APPLE_ID,
+      appleIdPassword: process.env.APPLE_ID_PASSWORD || '',
+      teamId: process.env.APPLE_TEAM_ID || '',
+    } : undefined,
   },
 
   // ── Installers ────────────────────────────────────────────────────
