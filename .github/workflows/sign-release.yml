@@ -198,35 +198,64 @@ jobs:
           
           echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> $GITHUB_ENV
 
-      - name: Build and Package
+      - name: Build all
+        run: |
+          npm run build:server
+          npm run build:client
+          npm run build:electron
+
+      - name: Bundle server
+        run: node scripts/package-server.mjs
+
+      - name: Package Electron app
         env:
-          APPLE_IDENTITY: ${{ secrets.APPLE_IDENTITY }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
           SQUAN_BUILD_DIR: ${{ github.workspace }}/squan-dist
         run: |
-          # Build and package (includes server bundling)
-          npm run package
+          mkdir -p $SQUAN_BUILD_DIR
+          npx @electron/packager . "Squan" \
+            --platform=darwin \
+            --arch=${{ matrix.arch }} \
+            --out="$SQUAN_BUILD_DIR" \
+            --overwrite \
+            --asar \
+            --asar-unpack="**/node_modules/node-pty/**" \
+            --extra-resource=dist-server \
+            --extra-resource=client/dist \
+            --ignore="^/(server|electron|scripts|docs|\.squan|\.vscode|\.git$|\.github|assets)" \
+            --ignore="^/(forge\.config|vite\.|tsconfig|postcss|\.env|\.gitignore)" \
+            --ignore="^/node_modules/(@electron/packager|@electron-forge|electron-forge|vite|@vitejs|tailwindcss|@tailwindcss|typescript|concurrently|@types|xterm|xterm-addon-fit|@xterm)"
           
           echo "=== Build output ==="
           ls -la $SQUAN_BUILD_DIR/
-          
-          # Find the app to sign
+
+      - name: Sign the app
+        env:
+          APPLE_IDENTITY: ${{ secrets.APPLE_IDENTITY }}
+          SQUAN_BUILD_DIR: ${{ github.workspace }}/squan-dist
+        run: |
           APP=$(find $SQUAN_BUILD_DIR -name "Squan.app" -type d | head -1)
-          if [ -n "$APP" ]; then
-            echo "Signing: $APP"
-            codesign --deep --force --options runtime \
-              --entitlements entitlements.plist \
-              --sign "$APPLE_IDENTITY" \
-              "$APP"
-            echo "Verifying signature..."
-            codesign --verify --deep --strict "$APP"
-            echo "Signed and verified!"
-          else
-            echo "No .app found to sign"
-            find $SQUAN_BUILD_DIR -type d -maxdepth 2
+          if [ -z "$APP" ]; then
+            echo "ERROR: No Squan.app found"
+            find $SQUAN_BUILD_DIR -type d -maxdepth 3
+            exit 1
           fi
+          
+          echo "Signing: $APP"
+          
+          # Sign all nested frameworks/helpers first, then the main app
+          find "$APP" -name "*.dylib" -o -name "*.framework" -type d | while read f; do
+            codesign --force --options runtime --sign "$APPLE_IDENTITY" "$f" 2>/dev/null || true
+          done
+          
+          # Sign the main app with entitlements
+          codesign --deep --force --options runtime \
+            --entitlements entitlements.plist \
+            --sign "$APPLE_IDENTITY" \
+            "$APP"
+          
+          echo "Verifying signature..."
+          codesign --verify --deep --strict "$APP"
+          echo "Signed and verified!"
 
       - name: Notarize the app
         env:
