@@ -4,13 +4,22 @@
 
 Squan orchestrates multiple AI agents working in parallel across your git repositories. Dispatch agents from a desktop app or control them from Telegram, Discord, Slack, WhatsApp, and 13+ other messaging platforms.
 
-![Version](https://img.shields.io/badge/version-2.8.0-blue) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-blue) ![License](https://img.shields.io/badge/license-Apache--2.0-green) ![Signed](https://img.shields.io/badge/code%20signing-SSL.com%20%7C%20Apple-orange)
+![Version](https://img.shields.io/badge/version-2.8.4-blue) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-blue) ![License](https://img.shields.io/badge/license-Apache--2.0-green) ![Signed](https://img.shields.io/badge/code%20signing-SSL.com%20%7C%20Apple-orange)
 
 **[📥 Download](https://squan.dev/download)** • **[📖 Guides](https://squan.dev/guides)** • **[🌐 Website](https://squan.dev)** • **[📺 Demo](#quick-demo)**
 
 ---
 
-## 🎉 What's New in v2.8.0
+## 🎉 What's New in v2.8.4
+
+### 🔧 Improvements
+- **Auto Port Detection**: Squan now automatically finds an available port if 3001 is in use (no more "port already in use" errors)
+- **Graceful Server Startup**: Better error handling and logging during server initialization
+- **Improved Stability**: Fixed server spawning to use Electron's bundled Node runtime
+
+---
+
+## What's New in v2.8.0
 
 ### 🔧 53 Built-in Tools Across 7 Categories
 
@@ -328,11 +337,11 @@ npm run make         # Creates installers (.exe, .dmg)
 
 ---
 
-## 📊 Project Stats (v2.8.0)
+## 📊 Project Stats (v2.8.4)
 
 - **53 built-in tools** across 7 categories
 - **17 messaging platform** integrations
-- **12,257 lines** of new code in v2.8.0
+- **12,257 lines** of new code in v2.8.x series
 - **36 new TypeScript files** (tool registry + gateway)
 - **4 AI providers** supported (Anthropic, OpenAI, Gemini, Ollama)
 - **1000+ MCP servers** available in the community
