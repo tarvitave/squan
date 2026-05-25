@@ -10,7 +10,7 @@ if (process.platform === 'win32') {
 
 import { app, BrowserWindow, Menu, ipcMain, nativeImage, shell, dialog } from 'electron'
 import { createSquanTray, updateSquanTray, destroySquanTray } from './tray.js'
-import { spawn, ChildProcess } from 'child_process'
+import { spawn, fork, ChildProcess } from 'child_process'
 import { join, resolve } from 'path'
 import { existsSync } from 'fs'
 import { createServer } from 'http'
@@ -88,13 +88,10 @@ async function startServer(): Promise<void> {
   console.log(`[squan] Client dir: ${clientDir}`)
   console.log(`[squan] File exists: ${existsSync(entry)}`)
 
-  // Use spawn with node — Electron's process.execPath is electron.exe, not node
-  // process.env.PATH should still have node; if not, try common locations
-  const nodeExe = 'node'
-  console.log(`[squan] Using node: ${nodeExe}`)
-  console.log(`[squan] PATH includes nodejs:`, (process.env.PATH ?? '').includes('nodejs'))
+  // Use fork() - it automatically uses Electron's Node runtime
+  console.log(`[squan] Forking server process`)
 
-  serverProcess = spawn(nodeExe, [entry], {
+  serverProcess = fork(entry, [], {
     cwd: serverCwd,
     env: {
       ...process.env,
@@ -103,8 +100,8 @@ async function startServer(): Promise<void> {
       SQUAN_CLIENT_DIR: clientDir,
       NODE_ENV: isDev ? 'development' : 'production',
     },
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+    silent: true,
   })
 
   serverProcess.stdout?.on('data', (d: Buffer) => {
