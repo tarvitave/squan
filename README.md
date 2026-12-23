@@ -377,6 +377,8 @@ See [LICENSE](LICENSE) for full text.
 - Website: [squan.dev](https://squan.dev)
 - GitHub: [@tarvitave](https://github.com/tarvitave)
 
+Built by [Colin Wynd](https://tarvit.com/squansq/) — more about SquansQ and how it compares with other agent tools.
+
 ---
 
 ## 🔗 Links
